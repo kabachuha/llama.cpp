@@ -149,122 +149,35 @@ def weight_name_key(name: str) -> tuple[int, str]:
     return (int(m.group(1)) if m else -1, name)
 
 
-class ShapeProxy:
-    """Duck-typed tensor stand-in carrying only shape/dtype, for the zero-I/O manifest pass.
+def size_label_for(entries: list["SourceEntry"], with_pruned: bool) -> str | None:
+    """Replicates GGUFWriter.get_total_parameter_count over the manifest output set.
 
-    modify_tensors() of most dense models only maps names; a few (packed MoE experts) slice
-    or permute the data. This proxy emulates the shape-level ops so the manifest can be
-    built without reading weight bytes; anything it cannot emulate raises and the caller
-    falls back to materializing the real tensor.
-    """
-
-    def __init__(self, shape: tuple[int, ...], dtype: torch.dtype):
-        self._shape = tuple(int(s) for s in shape)
-        self.dtype = dtype
-
-    @property
-    def shape(self) -> torch.Size:
-        return torch.Size(self._shape)
-
-    @property
-    def ndim(self) -> int:
-        return len(self._shape)
-
-    def dim(self) -> int:
-        return len(self._shape)
-
-    def numel(self) -> int:
-        n = 1
-        for s in self._shape:
-            n *= s
-        return n
-
-    def __len__(self) -> int:
-        return self._shape[0] if self._shape else 0
-
-    def contiguous(self) -> "ShapeProxy":
-        return self
-
-    def clone(self) -> "ShapeProxy":
-        return self
-
-    def detach(self) -> "ShapeProxy":
-        return self
-
-    def float(self) -> "ShapeProxy":
-        return ShapeProxy(self._shape, torch.float32)
-
-    def half(self) -> "ShapeProxy":
-        return ShapeProxy(self._shape, torch.float16)
-
-    def to(self, *args: Any, **kwargs: Any) -> "ShapeProxy":
-        dtype = kwargs.get("dtype")
-        if dtype is None:
-            for a in args:
-                if isinstance(a, torch.dtype):
-                    dtype = a
-        return ShapeProxy(self._shape, dtype if dtype is not None else self.dtype)
-
-    @property
-    def T(self) -> "ShapeProxy":
-        return ShapeProxy(tuple(reversed(self._shape)), self.dtype)
-
-    def permute(self, *dims: int) -> "ShapeProxy":
-        if len(dims) == 1 and isinstance(dims[0], (tuple, list)):
-            dims = tuple(dims[0])
-        return ShapeProxy(tuple(self._shape[d] for d in dims), self.dtype)
-
-    def transpose(self, d0: int, d1: int) -> "ShapeProxy":
-        shape = list(self._shape)
-        shape[d0], shape[d1] = shape[d1], shape[d0]
-        return ShapeProxy(tuple(shape), self.dtype)
-
-    def unsqueeze(self, dim: int) -> "ShapeProxy":
-        shape = list(self._shape)
-        shape.insert(dim if dim >= 0 else dim + len(shape) + 1, 1)
-        return ShapeProxy(tuple(shape), self.dtype)
-
-    def squeeze(self) -> "ShapeProxy":
-        return ShapeProxy(tuple(s for s in self._shape if s != 1), self.dtype)
-
-    def view(self, *shape: Any) -> "ShapeProxy":
-        if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
-            shape = tuple(shape[0])
-        return ShapeProxy(tuple(shape), self.dtype)
-
-    reshape = view
-
-    def __getitem__(self, idx: Any) -> "ShapeProxy":
-        if not isinstance(idx, tuple):
-            idx = (idx,)
-        n_ellipsis = sum(1 for i in idx if i is Ellipsis)
-        if n_ellipsis > 1:
-            raise IndexError("only one Ellipsis allowed")
-        if n_ellipsis == 1:
-            n_spec = len(idx) - 1
-            if n_spec > len(self._shape):
-                raise IndexError("too many indices for tensor")
-            keep = len(self._shape) - n_spec
-            expanded: list[Any] = []
-            for i in idx:
-                if i is Ellipsis:
-                    expanded.extend([slice(None)] * keep)
+    with_pruned=True counts the whole model (what convert_hf_to_gguf saw);
+    with_pruned=False counts only the tensors the driver adds to the writer."""
+    total_params = shared_params = expert_params = 0
+    expert_sum = 0
+    n_expert_tensors = 0
+    for e in entries:
+        for o in e.outputs:
+            if o.pruned and not with_pruned:
+                continue
+            name, shape = o.name, o.shape
+            size = int(np.prod(shape))
+            if "_exps." in name:
+                if len(shape) >= 3:
+                    expert_count = shape[-2 if ".bias" in name else -3]
+                    expert_params += size // expert_count
+                    expert_sum += expert_count
+                    n_expert_tensors += 1
                 else:
-                    expanded.append(i)
-            idx = tuple(expanded)
-        shape: list[int] = []
-        for s, ix in zip(self._shape, idx):
-            if isinstance(ix, int):
-                continue  # indexed dim drops
-            if isinstance(ix, slice):
-                shape.append(len(range(*ix.indices(s))))
+                    shared_params += size
             else:
-                raise TypeError(f"unsupported index type {type(ix)}")
-        shape.extend(self._shape[len(idx):])  # remaining dims are kept
-        return ShapeProxy(tuple(shape), self.dtype)
-
-    def numpy(self) -> np.ndarray:
-        raise RuntimeError("ShapeProxy carries no data")
+                shared_params += size
+            total_params += size
+    if total_params <= 0:
+        return None
+    expert_count = (expert_sum // n_expert_tensors) if n_expert_tensors > 0 else 0
+    return gguf.size_label(total_params, shared_params, expert_params, expert_count)
 
 
 # ---------------------------------------------------------------------------
@@ -513,22 +426,27 @@ class SourceEntry:
     bid: int | None
     outputs: list[OutputTensor] = field(default_factory=list)
     eager_fallback: bool = False               # modify_tensors needed real data in the manifest pass
+    group: list["SourceEntry"] | None = None   # entries that must be fed to reproduce the outputs
 
 
 def build_manifest(model: ModelBase, prune_layers: list[int], eager: bool) -> tuple[list[SourceEntry], int]:
     """Phase 1: enumerate tensors and resolve names/shapes/intermediate types.
 
-    Runs BEFORE dequant_model(): the safetensors loaders are still lazy meta tensors, so
-    nothing but metadata is read. modify_tensors() runs against a ShapeProxy; models whose
-    modify_tensors() needs real data fall back to materializing that single tensor.
+    Runs AFTER dequant_model(): the quant aux tensors (fp8 scales, gptq weights, ...) are
+    already consumed, so modify_tensors() only ever sees mappable weight names. The
+    safetensors loaders are still lazy, so nothing but metadata is read: modify_tensors()
+    runs against shape-only meta tensors; models whose modify_tensors() needs real data
+    fall back to materializing that single tensor.
 
-    Tensors that cannot be name-mapped (fp8 scales, gptq aux tensors, ...) are skipped:
-    dequant_model() consumes exactly those, and map_tensor_name() rejects the rest, so the
-    manifest ends up with the same source set the streaming phase will write.
+    Models that buffer tensors inside modify_tensors() (stacked MoE experts) yield their
+    merged outputs only from the entry that completes the buffer. The entries that fed the
+    buffer yielded nothing, so they are collected into that entry's group: the streaming
+    pass feeds the whole group, in order, to reproduce the merged outputs.
     """
     items = list(chain(model.generate_extra_tensors(), model.get_tensors()))
     entries: list[SourceEntry] = []
     pending: list[OutputTensor] = []
+    fed: list[SourceEntry] = []  # entries whose modify_tensors() buffered data, awaiting a yield
 
     for name, data in items:
         if name.endswith((".attention.masked_bias", ".attention.bias", ".rotary_emb.inv_freq")):
@@ -557,7 +475,7 @@ def build_manifest(model: ModelBase, prune_layers: list[int], eager: bool) -> tu
             entry.eager_fallback = True
             del real
         else:
-            proxy = ShapeProxy(shape, dtype)
+            proxy = torch.empty(shape, dtype=dtype, device="meta")
             try:
                 mapped_tensors = list(model.modify_tensors(proxy, name, bid))
             except ValueError as e:
@@ -565,7 +483,7 @@ def build_manifest(model: ModelBase, prune_layers: list[int], eager: bool) -> tu
                     raise
                 logger.debug("manifest: skipping unmappable tensor %s", name)
                 continue
-            except Exception as e:  # noqa: BLE001 - any op the proxy cannot emulate
+            except Exception as e:  # noqa: BLE001 - any op a meta tensor cannot do
                 logger.debug("manifest: modify_tensors(%s) needs real data (%s), materializing", name, e)
                 real = LazyTorchTensor.to_eager(data)
                 try:
@@ -577,6 +495,14 @@ def build_manifest(model: ModelBase, prune_layers: list[int], eager: bool) -> tu
                     continue
                 entry.eager_fallback = True
                 del real
+
+        if mapped_tensors:
+            entry.group = fed + [entry]
+            fed = []
+        else:
+            # buffered by modify_tensors() (stacked experts), or dropped (tied lm_head):
+            # either way it feeds the next entry that yields
+            fed.append(entry)
 
         for new_name, new_data in mapped_tensors:
             n_dims = len(new_data.shape)
@@ -825,13 +751,10 @@ def main() -> int:
     for f in args.tensor_type_file:
         tt_tokens += read_tensor_type_file(Path(f))
 
-    # ---- manifest pass FIRST: the safetensors loaders are still lazy meta tensors here, so
-    #      this reads no weight bytes; dequantization runs after it ----
-    t0 = time.time()
-    entries, n_blk_after_prune = build_manifest(model, prune_layers, args.eager_manifest)
-    logger.info("manifest: %d source tensors in %.1fs", len(entries), time.time() - t0)
-
-    # ---- dequantization + fusion setup (same order as ModelBase.prepare_tensors) ----
+    # ---- dequantization + fusion setup (same order as ModelBase.prepare_tensors); runs before
+    #      the manifest so modify_tensors() only sees post-dequant names: quant aux tensors
+    #      (fp8 scales, gptq weights, ...) are consumed here, and models that buffer tensors
+    #      inside modify_tensors() (stacked MoE experts) would otherwise see them ----
     if any(n.endswith((".k_scale", ".v_scale")) for n in model.model_tensors):
         logger.error("models with KV cache scales (.k_scale/.v_scale) are not supported by the streaming writer")
         return 1
@@ -839,6 +762,11 @@ def main() -> int:
     model.dequant_model()
     model.prepare_gate_up_fusion()
     model.prepare_qkv_fusion()
+
+    # ---- manifest pass: the safetensors loaders are still lazy, so this reads no weight bytes ----
+    t0 = time.time()
+    entries, n_blk_after_prune = build_manifest(model, prune_layers, args.eager_manifest)
+    logger.info("manifest: %d source tensors in %.1fs", len(entries), time.time() - t0)
 
     # flatten to worker slots, then order them like llama_model_loader::weights_map
     # (blk number, name), which is the order llama-quantize writes its output tensors in
@@ -941,6 +869,19 @@ def main() -> int:
 
     model.prepare_metadata(vocab_only=False)
 
+    # llama-quantize copies the input file's KV verbatim, so general.size_label describes
+    # the model convert_hf_to_gguf saw: unpruned. prepare_metadata counted the pruned
+    # tensor infos added above. Restore the unpruned label when it was computed here
+    # (a label parsed from the model name or overridden stays untouched).
+    if prune_layers:
+        kv = writer.kv_data[0]
+        cur = kv.get(gguf.Keys.General.SIZE_LABEL)
+        computed_label = size_label_for(entries, with_pruned=False)
+        if cur is not None and computed_label is not None and cur.value == computed_label:
+            full_label = size_label_for(entries, with_pruned=True)
+            if full_label is not None and full_label != computed_label:
+                kv[gguf.Keys.General.SIZE_LABEL] = gguf.GGUFValue(value=full_label, type=gguf.GGUFValueType.STRING)
+
     # The llama-quantize C writer re-appends general.quantization_version and
     # general.file_type at the end of the KV section (gguf_set_val_* removes the
     # existing entry, then appends), before the imatrix KV overrides and the
@@ -979,8 +920,9 @@ def main() -> int:
     writer.write_ti_data_to_file()
 
     # ---- streaming pass: load -> bf16 mirror -> merge -> cast -> quantize -> write ----
-    # weights are re-fetched from the (post-dequantization) loaders one tensor at a time, so
-    # only a single weight lives in RAM at any moment; tensors that are not in model_tensors
+    # weights are re-fetched from the (post-dequantization) loaders one source tensor at a
+    # time, so only a single weight lives in RAM per group step; the merged outputs a group
+    # yields stay cached until written. Tensors that are not in model_tensors
     # (generate_extra_tensors, e.g. rope_freqs) are small by construction and materialized once
     t0 = time.time()
     n_written = 0
@@ -988,8 +930,8 @@ def main() -> int:
     pending = Counter(e_idx for e_idx, _ in flat)
     cache: dict[int, dict[str, torch.Tensor]] = {}
 
-    needed_extra = {entries[i].name for i in {e_idx for e_idx, _ in flat}
-                    if entries[i].name not in model.model_tensors}
+    needed_extra = {src.name for e_idx, _ in flat for src in (entries[e_idx].group or [entries[e_idx]])
+                    if src.name not in model.model_tensors}
     extras: dict[str, torch.Tensor] = {}
     if needed_extra:
         for name, t in model.generate_extra_tensors():
@@ -1000,23 +942,30 @@ def main() -> int:
         for e_idx, o in flat:
             if e_idx not in cache:
                 e = entries[e_idx]
-                loader = model.model_tensors.get(e.name)
-                if loader is not None:
-                    t = loader()
-                    data = t if isinstance(t, torch.Tensor) else LazyTorchTensor.to_eager(t)
-                else:
-                    data = extras[e.name]
-                # mirror the staged pipeline: the on-disk merged checkpoint is bf16
-                data = data.to(torch.bfloat16)
-                key = e.name
-                key_mod = key[:-len(".weight")] if key.endswith(".weight") else (key[:-len(".bias")] if key.endswith(".bias") else key)
-                lw = lora_map.get(key_mod)
-                if lw is not None:
-                    data = merge_lora_weight(data, lw)
-                # convert_hf_to_gguf: "convert any unsupported data types to float32"
-                if data.dtype not in (torch.float16, torch.float32):
-                    data = data.to(torch.float32)
-                cache[e_idx] = dict(model.modify_tensors(data, e.name, e.bid))
+                # feed the whole group in order: entries whose modify_tensors() buffered data
+                # (stacked experts) yield nothing on their own, their contribution lands in
+                # the outputs of the entry that completes the buffer
+                merged: dict[str, torch.Tensor] = {}
+                for src in (e.group or [e]):
+                    loader = model.model_tensors.get(src.name)
+                    if loader is not None:
+                        t = loader()
+                        data = t if isinstance(t, torch.Tensor) else LazyTorchTensor.to_eager(t)
+                    else:
+                        data = extras[src.name]
+                    # mirror the staged pipeline: the on-disk merged checkpoint is bf16
+                    data = data.to(torch.bfloat16)
+                    key = src.name
+                    key_mod = key[:-len(".weight")] if key.endswith(".weight") else (key[:-len(".bias")] if key.endswith(".bias") else key)
+                    lw = lora_map.get(key_mod)
+                    if lw is not None:
+                        data = merge_lora_weight(data, lw)
+                    # convert_hf_to_gguf: "convert any unsupported data types to float32"
+                    if data.dtype not in (torch.float16, torch.float32):
+                        data = data.to(torch.float32)
+                    for new_name, new_data in model.modify_tensors(data, src.name, src.bid):
+                        merged[new_name] = new_data
+                cache[e_idx] = merged
 
             d2 = cache[e_idx][o.name]
 
@@ -1030,7 +979,8 @@ def main() -> int:
                 dtype_name = "F16"
             elif o.itype == GGMLQuantizationType.BF16:
                 arr = d2.to(torch.float32).to(torch.bfloat16)
-                raw = arr.view(torch.uint8).numpy().tobytes()
+                # .to() preserves strides and the bit-cast view needs stride(-1) == 1
+                raw = arr.contiguous().view(torch.uint8).numpy().tobytes()
                 dtype_name = "BF16"
             else:
                 raise RuntimeError(f"{o.name}: unexpected intermediate type {o.itype}")

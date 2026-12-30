@@ -16,7 +16,7 @@
 //     TT <pattern> <ggml_type>            (repeatable; --tensor-type / --tensor-type-file)
 //     T <name> <imatrix_name> <src_type> <n_dims> <ne0> [ne1] [ne2]   (repeatable, output order)
 //     END
-//   init response (text lines):
+//   init response (length-prefixed frames, text payload only):
 //     OK <ftype_int> <n_tensors> <imatrix_entries> <imatrix_chunks> [imatrix_dataset]
 //     T <idx> <name> <target_type> <nbytes> <row_bytes>   (repeatable, manifest order)
 //     END
@@ -502,10 +502,16 @@ static void worker_init(worker & wk) {
                     params.pure = val == "1";
                 } else if (key == "quantize_output_tensor") {
                     params.quantize_output_tensor = val == "1";
-                } else if (key == "output_tensor_type") {
-                    params.output_tensor_type = val == "-" ? GGML_TYPE_COUNT : parse_ggml_type(val.c_str());
-                } else if (key == "token_embedding_type") {
-                    params.token_embedding_type = val == "-" ? GGML_TYPE_COUNT : parse_ggml_type(val.c_str());
+                } else if (key == "output_tensor_type" || key == "token_embedding_type") {
+                    ggml_type * dst = key == "output_tensor_type" ? &params.output_tensor_type : &params.token_embedding_type;
+                    if (val == "-") {
+                        *dst = GGML_TYPE_COUNT;
+                    } else {
+                        *dst = parse_ggml_type(val.c_str());
+                        if (*dst == GGML_TYPE_COUNT) {
+                            throw std::runtime_error("invalid ggml_type '" + val + "' for " + key);
+                        }
+                    }
                 } else if (key == "max_buf_size") {
                     wk.max_buf_size = (size_t) std::stoull(val);
                 } else if (key == "nthread") {

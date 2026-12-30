@@ -937,6 +937,17 @@ def main() -> int:
 
     model.prepare_metadata(vocab_only=False)
 
+    # The llama-quantize C writer re-appends general.quantization_version and
+    # general.file_type at the end of the KV section (gguf_set_val_* removes the
+    # existing entry, then appends), before the imatrix KV overrides and the
+    # pruned block count. Reproduce that order: drop the entries prepare_metadata
+    # inserted, then re-add them in the C writer's order.
+    kv = writer.kv_data[0]
+    kv.pop("general.quantization_version", None)
+    kv.pop("general.file_type", None)
+    if prune_layers:
+        kv.pop(f"{writer.arch}.block_count", None)
+    writer.add_quantization_version(gguf.GGML_QUANT_VERSION)
     writer.add_file_type(plan["ftype_int"])
     if args.imatrix is not None:
         writer.add_string("quantize.imatrix.file", Path(args.imatrix).name)
@@ -946,7 +957,6 @@ def main() -> int:
         if plan["imatrix_chunks"] > 0:
             writer.add_uint32("quantize.imatrix.chunks_count", plan["imatrix_chunks"])
     if prune_layers:
-        # llama-quantize rewrites block_count after pruning
         writer.add_block_count(n_blk_after_prune)
 
     # ---- disk guard (after prepare_metadata: it may templatize fname_out) ----

@@ -185,9 +185,8 @@ def step_quantize(f16_path: Path, out_path: Path, args: argparse.Namespace) -> N
     f16_size = f16_path.stat().st_size
     check_disk(out_path.parent, f16_size // 4 + 2**30, f"quantized output in {out_path}")
 
-    cmd = [str(REPO_ROOT / "build" / "bin" / "llama-quantize"), str(f16_path), str(out_path), args.type]
-    if args.threads:
-        cmd += [str(args.threads)]
+    # llama-quantize parses all --flags before the positional args
+    cmd = [str(REPO_ROOT / "build" / "bin" / "llama-quantize")]
     if args.imatrix is not None:
         cmd += ["--imatrix", str(args.imatrix)]
     for tt in args.tensor_type:
@@ -206,6 +205,9 @@ def step_quantize(f16_path: Path, out_path: Path, args: argparse.Namespace) -> N
         cmd += ["--leave-output-tensor"]
     if args.max_buffer_size:
         cmd += ["--max-buffer-size", str(args.max_buffer_size)]
+    cmd += [str(f16_path), str(out_path), args.type]
+    if args.threads:
+        cmd += [str(args.threads)]
     subprocess.run(cmd, check=True)
 
 

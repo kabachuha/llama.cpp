@@ -175,7 +175,7 @@ def step_convert(merged_dir: Path, f16_path: Path, model_name: str | None) -> No
     check_disk(f16_path.parent, 10 * 2**30, f"f16 GGUF in {f16_path}")
 
     cmd = [sys.executable, str(REPO_ROOT / "convert_hf_to_gguf.py"), str(merged_dir),
-           "--outtype", "f16", "-o", str(f16_path)]
+           "--outtype", "f16", "--outfile", str(f16_path)]
     if model_name:
         cmd += ["--model-name", model_name]
     subprocess.run(cmd, cwd=str(REPO_ROOT), check=True)

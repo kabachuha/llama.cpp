@@ -62,7 +62,7 @@ def tensor_bytes(path: Path, t, offsets: bool = True) -> bytes:
 
 
 def compare_data(a_path: Path, b_path: Path, a, b) -> tuple[bool, int]:
-    """Return (equal, first_diff_offset) comparing raw tensor bytes."""
+    """Return (equal, first_diff_offset_within_tensor) comparing raw tensor bytes."""
     if a.n_bytes != b.n_bytes:
         return False, -1
     with open(a_path, "rb") as fa, open(b_path, "rb") as fb:
@@ -79,9 +79,7 @@ def compare_data(a_path: Path, b_path: Path, a, b) -> tuple[bool, int]:
                     if ca[i] != cb[i]:
                         return False, pos + i
                 return False, pos + n
-            fa_pos = fa.tell()
-            fb_pos = fb.tell()
-            pos = fa_pos  # a's absolute position; offsets are only reported for diagnostics
+            pos += len(ca)
             remaining -= len(ca)
     return True, -1
 

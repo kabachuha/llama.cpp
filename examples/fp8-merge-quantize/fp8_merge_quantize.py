@@ -526,11 +526,9 @@ def build_manifest(model: ModelBase, prune_layers: list[int], eager: bool) -> tu
     dequant_model() consumes exactly those, and map_tensor_name() rejects the rest, so the
     manifest ends up with the same source set the streaming phase will write.
     """
-    mapped: dict[int, str] = {}
-    next_id = [0]
-
     items = list(chain(model.generate_extra_tensors(), model.get_tensors()))
     entries: list[SourceEntry] = []
+    pending: list[OutputTensor] = []
 
     for name, data in items:
         if name.endswith((".attention.masked_bias", ".attention.bias", ".rotary_emb.inv_freq")):
@@ -585,18 +583,24 @@ def build_manifest(model: ModelBase, prune_layers: list[int], eager: bool) -> tu
             itype = intermediate_type_for(model, name, new_name, bid, n_dims)
 
             out = OutputTensor(name=new_name, shape=tuple(int(s) for s in new_data.shape), itype=itype)
-
-            # --prune-layers handling, same semantics as llama-quantize
-            remapped = remap_layer(new_name, prune_layers, mapped, next_id)
-            if remapped == "":
-                out.pruned = True
-                out.remapped_name = ""
-            else:
-                out.remapped_name = remapped
-                out.imatrix_name = remap_imatrix(remapped, mapped)
             entry.outputs.append(out)
+            pending.append(out)
 
         entries.append(entry)
+
+    # llama-quantize assigns prune remap ids while walking weights_map (blk number, name order);
+    # source names are HF-format, so sort the mapped names instead and assign ids in that order
+    mapped: dict[int, str] = {}
+    next_id = [0]
+    pending.sort(key=lambda o: weight_name_key(o.name))
+    for out in pending:
+        remapped = remap_layer(out.name, prune_layers, mapped, next_id)
+        if remapped == "":
+            out.pruned = True
+            out.remapped_name = ""
+        else:
+            out.remapped_name = remapped
+            out.imatrix_name = remap_imatrix(remapped, mapped)
 
     return entries, next_id[0]
 

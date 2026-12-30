@@ -4072,7 +4072,8 @@ void llama_quant_compute_types(
     qs->i_ffn_gate = 0;
     qs->i_ffn_up = 0;
     qs->n_fallback = 0;
-    qs->has_imatrix = false;
+    // same as llama_model_quantize_impl: an imatrix changes the type selection rules
+    qs->has_imatrix = qs->params->imatrix != nullptr;
     qs->has_tied_embeddings = true;
 
     // build metadata from tensor names

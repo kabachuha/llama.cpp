@@ -222,7 +222,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--workdir", type=Path, default=Path("/dev/shm/fp8-merge-parity"),
                     help="scratch dir for the bf16 base and the f16 GGUF (keep it on tmpfs)")
     ap.add_argument("--merged-dir", type=Path, default=None,
-                    help="dir for the merged bf16 checkpoint (default: <output dir>/merged)")
+                    help="dir for the merged bf16 checkpoint (default: <output dir>/<model dir name>)")
     ap.add_argument("-j", "--threads", type=int, default=0, help="llama-quantize threads (0 = its default)")
     ap.add_argument("--torch-threads", type=int, default=min(16, os.cpu_count() or 8),
                     help="torch CPU threads for the peft merge (must match the hybrid run)")
@@ -255,7 +255,10 @@ def main() -> int:
     workdir.mkdir(parents=True, exist_ok=True)
     base_dir = workdir / "base"
     f16_path = workdir / "model-f16.gguf"
-    merged_dir = args.merged_dir if args.merged_dir is not None else args.output.parent / "merged"
+    # Named after the source model dir: convert's metadata heuristics parse the dir name
+    # (basename/finetune/size_label), so the parity run must show convert the same name
+    # the hybrid run sees.
+    merged_dir = args.merged_dir if args.merged_dir is not None else args.output.parent / model_dir.name
     args.output.parent.mkdir(parents=True, exist_ok=True)
 
     def cleanup(p: Path) -> None:

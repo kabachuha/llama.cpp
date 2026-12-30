@@ -435,6 +435,7 @@ struct worker {
     size_t max_buf_size = 8ull*1024*1024*1024;
     std::unordered_map<std::string, std::vector<float>> values_data;
     std::vector<llama_model_imatrix_data> imatrix_arr;
+    std::vector<std::pair<std::string, ggml_type>> tt_opts; // owns the strings tt_arr points into
     std::vector<llama_model_tensor_override> tt_arr;
     std::vector<tensor_job> jobs;
     std::vector<ggml_tensor *> stubs;
@@ -462,7 +463,7 @@ static void worker_init(worker & wk) {
 
     llama_quant_model_desc desc = {};
     llama_model_quantize_params params = llama_model_quantize_default_params();
-    std::vector<std::pair<std::string, ggml_type>> tt_opts;
+    std::string arch_str; // desc.architecture points into it
     std::string imatrix_file;
     std::string ftype_str_in;
     bool have_model = false;
@@ -479,7 +480,8 @@ static void worker_init(worker & wk) {
         if (words[0] == "END") {
             break;
         } else if (words[0] == "MODEL" && words.size() == 10) {
-            desc.architecture  = words[1].c_str();
+            arch_str = words[1];
+            desc.architecture  = arch_str.c_str();
             desc.n_layer       = (uint32_t) std::stoll(words[2]);
             desc.n_embd        = (uint32_t) std::stoll(words[3]);
             desc.n_ff          = (uint32_t) std::stoll(words[4]);
@@ -534,7 +536,7 @@ static void worker_init(worker & wk) {
             if (type == GGML_TYPE_COUNT) {
                 throw std::runtime_error("invalid ggml_type '" + words[2] + "' for tensor-type pattern '" + words[1] + "'");
             }
-            tt_opts.emplace_back(words[1], type);
+            wk.tt_opts.emplace_back(words[1], type);
         } else if (words[0] == "T" && words.size() >= 5) {
             tensor_job job;
             job.name         = words[1];
@@ -589,7 +591,7 @@ static void worker_init(worker & wk) {
     }
 
     // tensor-type overrides
-    for (const auto & [pattern, type] : tt_opts) {
+    for (const auto & [pattern, type] : wk.tt_opts) {
         wk.tt_arr.push_back({pattern.c_str(), type});
     }
     wk.tt_arr.push_back({nullptr, GGML_TYPE_COUNT});

@@ -21,10 +21,12 @@
 //     T <idx> <name> <target_type> <nbytes> <row_bytes>   (repeatable, manifest order)
 //     END
 //     (or a single: ERR <message>)
-//   quant job (frame): [u32 payload_len] "QUANT <idx> <src_dtype> <nbytes>\n" + <nbytes> raw bytes
-//   quant response (frame): [u32 payload_len] "DONE <idx> <target_type> <nbytes>\n" + <nbytes> bytes
-//     (or: [u32 payload_len] "ERR <message>\n")
+//   quant job (frame): [u64 payload_len] "QUANT <idx> <src_dtype> <nbytes>\n" + <nbytes> raw bytes
+//   quant response (frame): [u64 payload_len] "DONE <idx> <target_type> <nbytes>\n" + <nbytes> bytes
+//     (or: [u64 payload_len] "ERR <message>\n")
 //   "QUIT\n" frame (no payload) shuts the worker down.
+//   The 64-bit length keeps stacked-expert tensors (several GiB of raw source bytes)
+//   frameable; a 32-bit one overflows on the first ffn_*_exps of a large MoE model.
 //
 // <src_type>/<src_dtype> is the intermediate GGUF type the classic pipeline would have produced
 // (convert_hf_to_gguf.py --outtype f16: F16 for 2D+ weights, F32 for norms and 1D tensors).
@@ -391,7 +393,7 @@ static std::vector<std::string> read_line_words(const std::string & line) {
     return words;
 }
 
-static bool read_u32(uint32_t & val) {
+static bool read_u64(uint64_t & val) {
     return std::fread(&val, sizeof(val), 1, stdin) == 1;
 }
 
@@ -400,7 +402,7 @@ static bool read_bytes(void * dst, size_t nbytes) {
 }
 
 static void write_frame(const std::string & header, const void * data, size_t nbytes) {
-    const uint32_t payload_len = (uint32_t) (header.size() + nbytes);
+    const uint64_t payload_len = (uint64_t) (header.size() + nbytes);
     std::fwrite(&payload_len, sizeof(payload_len), 1, stdout);
     std::fwrite(header.data(), 1, header.size(), stdout);
     if (nbytes > 0) {
@@ -789,11 +791,11 @@ int main(int argc, char ** argv) {
 
         // quant job loop
         for (;;) {
-            uint32_t payload_len;
-            if (!read_u32(payload_len)) {
+            uint64_t payload_len;
+            if (!read_u64(payload_len)) {
                 break; // EOF
             }
-            if (payload_len > (1u << 31)) {
+            if (payload_len > (uint64_t{1} << 40)) {
                 throw std::runtime_error("quant frame too large");
             }
             std::vector<uint8_t> payload(payload_len);

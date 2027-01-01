@@ -540,7 +540,7 @@ class Worker:
 
     def _rframe_text(self) -> str:
         # every worker response is a length-prefixed frame; init responses carry text only
-        (payload_len,) = struct.unpack("<I", self._readn(4))
+        (payload_len,) = struct.unpack("<Q", self._readn(8))
         return self._readn(payload_len).decode("utf-8").rstrip("\r\n")
 
     def _rlline(self) -> str:
@@ -582,13 +582,14 @@ class Worker:
         return plan
 
     def quant(self, idx: int, dtype_name: str, data: bytes) -> tuple[str, bytes]:
+        # u64 frame length: stacked-expert source tensors exceed 4 GiB on large MoE models
         header = f"QUANT {idx} {dtype_name} {len(data)}\n".encode("utf-8")
-        self._in.write(struct.pack("<I", len(header) + len(data)))
+        self._in.write(struct.pack("<Q", len(header) + len(data)))
         self._in.write(header)
         self._in.write(data)
         self._in.flush()
 
-        (payload_len,) = struct.unpack("<I", self._readn(4))
+        (payload_len,) = struct.unpack("<Q", self._readn(8))
         payload = self._readn(payload_len)
         nl = payload.index(b"\n")
         hdr = payload[:nl].decode("utf-8")
@@ -604,7 +605,7 @@ class Worker:
 
     def close(self) -> None:
         try:
-            self._in.write(struct.pack("<I", len("QUIT\n")))
+            self._in.write(struct.pack("<Q", len("QUIT\n")))
             self._in.write(b"QUIT\n")
             self._in.flush()
         except (BrokenPipeError, OSError):

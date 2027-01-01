@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
 """On-the-fly FP8 + LoRA merge -> quantized GGUF, streamed in a single pass.
 
-Takes an FP8 (or mixed precision) safetensors directory + a PEFT LoRA adapter directory,
+Takes an FP8 (or mixed precision) safetensors directory + a LoRA adapter directory,
 merges the adapter into the dequantized weights tensor by tensor (never loading the full
 model into RAM), requantizes each merged tensor to the target ggml types and writes the
 result directly into one quantized GGUF. No fp16/q8 intermediate ever touches disk.
+
+Two adapter formats are supported:
+  - vanilla PEFT saves (one lora_A/lora_B pair per targeted module),
+  - unsloth saves, which additionally carry fused MoE expert LoRA on the 3-D expert
+    parameters (gate_up_proj / down_proj) in peft ParamWrapper layouts (lora_A rows
+    grouped per expert, lora_B columns rank_major or grouped per expert). The fused
+    delta of each expert is computed one expert at a time and applied to the per-expert
+    checkpoint tensors before the conversion package stacks them.
 
 The quantization side mirrors llama-quantize: same ftype/tensor-type resolution (through the
 llama-ext.h API via the C++ worker), same imatrix handling, same kernels. The conversion side
@@ -192,8 +200,80 @@ class LoraWeight:
     dtype: torch.dtype
 
 
-def load_lora_adapter(dir_lora: Path) -> dict[str, LoraWeight]:
-    """Load a PEFT adapter directory into {normalized module path: LoraWeight}."""
+@dataclass
+class FusedExpertStack:
+    """One fused MoE expert parameter (gate_up_proj / down_proj) with its LoRA factors.
+
+    unsloth trains MoE expert LoRA on the fused 3-D expert parameters via peft's
+    target_parameters/ParamWrapper. Saved factors:
+      A: (num_experts * r, in_features), rows grouped per expert (expert e owns
+         contiguous rows [e*r, (e+1)*r))
+      B: (out_features, num_experts * r); column packing per the recorded layout:
+         rank_major       -> B.reshape(out, r, E), column j = rank j//E, expert j%E
+         grouped_by_expert -> B.reshape(out, E, r), column j = expert j//r, rank j%r
+    The merge delta of expert e is B_e @ A_e in (out, in) orientation, laid out like
+    the base parameter slice; for gate_up_proj the first out//2 rows are gate, the
+    rest up (gate first, matching the fused parameter and the GGUF stacking).
+    """
+
+    parameter: str            # "gate_up_proj" | "down_proj"
+    A: torch.Tensor
+    B: torch.Tensor
+    b_layout: str
+    scaling: float
+    dtype: torch.dtype
+    num_experts: int
+    rank: int
+    out_features: int
+    in_features: int
+
+
+@dataclass
+class LoraBundle:
+    regular: dict[str, LoraWeight]                          # normalized module path -> weight
+    fused: dict[str, dict[str, FusedExpertStack]]           # owner module path -> parameter -> stack
+
+
+# leaf name -> the fused parameter it draws its delta from (gate/up share gate_up_proj)
+_EXPERT_LEAF_PARAM = {"gate_proj": "gate_up_proj", "up_proj": "gate_up_proj", "down_proj": "down_proj"}
+
+
+def _unsloth_fused_record(cfg: dict[str, Any]) -> dict[str, Any]:
+    rec = cfg.get("unsloth_fused_expert_lora")
+    if not isinstance(rec, dict):
+        am = cfg.get("auto_mapping")
+        if isinstance(am, dict):
+            rec = am.get("unsloth_fused_expert_lora")
+    return rec if isinstance(rec, dict) else {}
+
+
+def _resolve_rank_alpha(rank_pattern: dict[str, Any], alpha_pattern: dict[str, Any],
+                        r0: int, alpha0: float, use_rslora: bool, names: list[str]) -> tuple[int, float]:
+    """peft rank/alpha pattern resolution; names are tried in order (module path first)."""
+    r_key = a_key = None
+    for name in names:
+        if r_key is None:
+            k = get_pattern_key(rank_pattern.keys(), name)
+            if k != name:
+                r_key = k
+        if a_key is None:
+            k = get_pattern_key(alpha_pattern.keys(), name)
+            if k != name:
+                a_key = k
+    r = int(rank_pattern.get(r_key, r0)) if r_key is not None else r0
+    alpha = float(alpha_pattern.get(a_key, alpha0)) if a_key is not None else alpha0
+    return r, (alpha / math.sqrt(r) if use_rslora else alpha / r)
+
+
+def load_lora_adapter(dir_lora: Path, model_dims: dict[str, int] | None = None) -> LoraBundle:
+    """Load a LoRA adapter directory (vanilla PEFT or unsloth format) into a LoraBundle.
+
+    unsloth adapters (markers: unsloth_fused_expert_lora record, lora_B_layout, or
+    target_parameters) carry fused MoE expert LoRA on the 3-D expert parameters
+    (gate_up_proj / down_proj) in addition to regular per-module LoRA; their keys have
+    no adapter-name segment. model_dims (hidden/moe_intermediate/num_experts) is used
+    to tell the two fused stacks apart by shape.
+    """
     cfg_path = dir_lora / "adapter_config.json"
     if not cfg_path.is_file():
         raise FileNotFoundError(f"no adapter_config.json in {dir_lora}")
@@ -214,13 +294,17 @@ def load_lora_adapter(dir_lora: Path) -> dict[str, LoraWeight]:
     rank_pattern: dict[str, Any] = cfg.get("rank_pattern") or {}
     alpha_pattern: dict[str, Any] = cfg.get("alpha_pattern") or {}
 
+    record = _unsloth_fused_record(cfg)
+    unsloth_mode = bool(record or cfg.get("lora_B_layout") or cfg.get("target_parameters"))
+
     st_path = dir_lora / "adapter_model.safetensors"
     if not st_path.is_file():
         raise FileNotFoundError(f"no adapter_model.safetensors in {dir_lora} (only safetensors adapters are supported)")
     from safetensors.torch import load_file
     tensors = load_file(str(st_path), device="cpu")
 
-    key_re = re.compile(r"^(?:base_model\.)?model\.(?P<module>.+)\.lora_(?P<ab>[AB])\.(?P<adapter>[^.]+)\.(?:weight|bias)$")
+    # unsloth saves strip the adapter-name segment ("...lora_A.weight"); peft saves keep it
+    key_re = re.compile(r"^(?:base_model\.)?model\.(?P<module>.+)\.lora_(?P<ab>[AB])\.(?:(?P<adapter>[^.]+)\.)?(?:weight|bias)$")
     grouped: dict[tuple[str, str], dict[str, torch.Tensor]] = {}
     for key, t in tensors.items():
         m = key_re.match(key)
@@ -229,7 +313,8 @@ def load_lora_adapter(dir_lora: Path) -> dict[str, LoraWeight]:
             continue
         if key.endswith(".bias"):
             raise NotImplementedError("lora bias tensors are not supported by this pipeline")
-        grouped.setdefault((m.group("module"), m.group("adapter")), {})[m.group("ab")] = t
+        adapter = m.group("adapter") or "default"
+        grouped.setdefault((m.group("module"), adapter), {})[m.group("ab")] = t
 
     adapters = {a for (_, a) in grouped}
     if len(adapters) > 1:
@@ -238,7 +323,9 @@ def load_lora_adapter(dir_lora: Path) -> dict[str, LoraWeight]:
         raise ValueError(f"no LoRA tensors found in {st_path}")
     adapter = "default" if "default" in adapters else next(iter(adapters))
 
-    result: dict[str, LoraWeight] = {}
+    # split pairs into regular modules and fused expert stacks (unsloth format)
+    regular_pairs: list[tuple[str, torch.Tensor, torch.Tensor]] = []
+    fused_pairs: dict[str, dict[str, tuple[torch.Tensor, torch.Tensor]]] = {}  # owner -> param slot -> (A, B)
     for (module, ad), parts in grouped.items():
         if ad != adapter:
             continue
@@ -247,19 +334,101 @@ def load_lora_adapter(dir_lora: Path) -> dict[str, LoraWeight]:
         A, B = parts["A"], parts["B"]
         if A.dtype not in (torch.bfloat16, torch.float16, torch.float32):
             raise ValueError(f"adapter dtype {A.dtype} for {module}: expected bf16/fp16 (or fp32)")
-        # per-module rank/alpha, same resolution as peft (tuners/lora/model.py)
-        r_key = get_pattern_key(rank_pattern.keys(), module)
-        r = int(rank_pattern.get(r_key, r0))
-        a_key = get_pattern_key(alpha_pattern.keys(), module)
-        alpha = float(alpha_pattern.get(a_key, alpha0))
-        scaling = alpha / math.sqrt(r) if use_rslora else alpha / r
+        owner = None
+        if unsloth_mode and module.endswith(".experts.base_layer"):
+            owner = module[: -len(".base_layer")]
+        elif unsloth_mode and module.endswith(".experts"):
+            owner = module
+        if owner is None:
+            regular_pairs.append((module, A, B))
+            continue
+        # peft nests one ParamWrapper per target parameter; the first registered is innermost
+        # (reached through ".base_layer"), the last one sits at the owner path. Which fused
+        # parameter each slot holds is decided by shape below, the slot only groups the pair.
+        slot = "inner" if module.endswith(".base_layer") else "outer"
+        fused_pairs.setdefault(owner, {})[slot] = (A, B)
+
+    result: dict[str, LoraWeight] = {}
+    for module, A, B in regular_pairs:
+        r, scaling = _resolve_rank_alpha(rank_pattern, alpha_pattern, r0, alpha0, use_rslora, [module])
         result[norm_module_name(module)] = LoraWeight(A=A, B=B, scaling=scaling, dtype=A.dtype)
 
-    if not result:
+    fused: dict[str, dict[str, FusedExpertStack]] = {}
+    for owner, slots in fused_pairs.items():
+        dims = model_dims or {}
+        hidden = int(dims.get("hidden") or 0)
+        moe_inter = int(dims.get("moe_intermediate") or 0)
+        parsed: dict[str, tuple[torch.Tensor, torch.Tensor, int, int, int, str | None]] = {}
+        for slot, (A, B) in slots.items():
+            if A.shape[0] % r0 != 0:
+                raise ValueError(f"fused expert LoRA at {owner} ({slot}): A rows {A.shape[0]} not divisible by r={r0}")
+            E = A.shape[0] // r0
+            if E <= 1:
+                raise ValueError(f"fused expert LoRA at {owner} ({slot}): derived num_experts={E}, expected a real expert stack")
+            in_f, out_f = int(A.shape[1]), int(B.shape[0])
+            if int(B.shape[1]) != A.shape[0]:
+                raise ValueError(f"fused expert LoRA at {owner} ({slot}): B cols {B.shape[1]} != A rows {A.shape[0]}")
+            param: str | None = None
+            if hidden and moe_inter:
+                if in_f == hidden and out_f == 2 * moe_inter:
+                    param = "gate_up_proj"
+                elif in_f == moe_inter and out_f == hidden:
+                    param = "down_proj"
+                else:
+                    raise ValueError(f"fused expert LoRA at {owner} ({slot}): factors ({tuple(A.shape)}, {tuple(B.shape)}) "
+                                     f"match neither gate_up_proj ({hidden}, {2 * moe_inter}) nor down_proj ({moe_inter}, {hidden})")
+            parsed[slot] = (A, B, E, in_f, out_f, param)
+        if len(parsed) == 2 and any(p is None for p in (parsed["inner"][5], parsed["outer"][5])):
+            # no model dims: tell the stacks apart by the factor shape relation
+            # gate_up (in=hidden, out=2*moe_inter) vs down (in=moe_inter, out=hidden)
+            (_, _, E1, in1, out1, _), (_, _, E2, in2, out2, _) = parsed["inner"], parsed["outer"]
+            if E1 != E2:
+                raise ValueError(f"fused expert LoRA at {owner}: stacks disagree on num_experts ({E1} vs {E2})")
+            if in1 == out2 and out1 == 2 * in2:
+                param_inner, param_outer = "gate_up_proj", "down_proj"
+            elif in2 == out1 and out2 == 2 * in1:
+                param_inner, param_outer = "down_proj", "gate_up_proj"
+            else:
+                raise ValueError(f"fused expert LoRA at {owner}: cannot tell the two stacks apart without model dims "
+                                 f"(factors {tuple(parsed['inner'][0].shape)}/{tuple(parsed['inner'][1].shape)} and "
+                                 f"{tuple(parsed['outer'][0].shape)}/{tuple(parsed['outer'][1].shape)})")
+            parsed["inner"] = (*parsed["inner"][:5], param_inner)
+            parsed["outer"] = (*parsed["outer"][:5], param_outer)
+        for slot, (A, B, E, in_f, out_f, param) in parsed.items():
+            if param is None:
+                raise ValueError(f"fused expert LoRA at {owner} ({slot}): a single stack cannot be identified without model dims")
+            if param in fused.get(owner, {}):
+                raise ValueError(f"fused expert LoRA at {owner}: duplicate {param} stack")
+            r, scaling = _resolve_rank_alpha(rank_pattern, alpha_pattern, r0, alpha0, use_rslora,
+                                             [owner, f"{owner}.{param}", param])
+            b_layout = (
+                ((record.get("parameters") or {}).get(param) or {}).get("lora_B_layout")
+                or record.get("lora_B_layout")
+                or cfg.get("lora_B_layout")
+                or "rank_major"
+            )
+            if b_layout not in ("rank_major", "grouped_by_expert"):
+                raise ValueError(f"fused expert LoRA at {owner} ({param}): unknown lora_B_layout {b_layout!r}")
+            a_layout = record.get("lora_A_layout", "grouped_by_expert")
+            if a_layout != "grouped_by_expert":
+                raise ValueError(f"fused expert LoRA at {owner} ({param}): unsupported lora_A_layout {a_layout!r}")
+            rec_e = ((record.get("parameters") or {}).get(param) or {}).get("num_experts")
+            if rec_e is not None and int(rec_e) != E:
+                raise ValueError(f"fused expert LoRA at {owner} ({param}): adapter records num_experts={rec_e}, factors imply {E}")
+            fused.setdefault(owner, {})[param] = FusedExpertStack(
+                parameter=param, A=A, B=B, b_layout=b_layout, scaling=scaling, dtype=A.dtype,
+                num_experts=E, rank=r, out_features=out_f, in_features=in_f)
+
+    if not result and not fused:
         raise ValueError(f"adapter '{adapter}' has no usable modules in {dir_lora}")
-    logger.info("loaded LoRA adapter '%s': %d modules, r=%d alpha=%g rslora=%s dtype=%s",
-                adapter, len(result), r0, alpha0, use_rslora, next(iter(result.values())).dtype)
-    return result
+    logger.info("loaded LoRA adapter '%s' (%s): %d modules, r=%d alpha=%g rslora=%s dtype=%s",
+                adapter, "unsloth" if unsloth_mode else "peft", len(result), r0, alpha0, use_rslora,
+                next(iter(result.values())).dtype if result else next(iter(next(iter(fused.values())).values())).dtype)
+    for owner, stacks in sorted(fused.items()):
+        logger.info("  fused expert LoRA at %s: %s", owner,
+                    ", ".join(f"{p} (E={s.num_experts}, r={s.rank}, in={s.in_features}, out={s.out_features}, B={s.b_layout})"
+                              for p, s in sorted(stacks.items())))
+    return LoraBundle(regular=result, fused=fused)
 
 
 def merge_lora_weight(w: torch.Tensor, lw: LoraWeight) -> torch.Tensor:
@@ -278,6 +447,58 @@ def merge_lora_weight(w: torch.Tensor, lw: LoraWeight) -> torch.Tensor:
     delta.mul_(lw.scaling)
     if lw.dtype in (torch.float16, torch.bfloat16):
         delta = delta.to(lw.dtype)
+    w += delta
+    return w
+
+
+def match_fused_expert(fused_map: dict[str, dict[str, FusedExpertStack]], key_mod: str):
+    """Resolve a per-expert source tensor name against the fused expert LoRA registry.
+
+    key_mod is a normalized checkpoint module path like "model.layers.4.mlp.experts.5.gate_proj"
+    (the ".weight" suffix stripped). Returns (stack, leaf, expert_id) or None.
+    """
+    for owner, stacks in fused_map.items():
+        if not key_mod.startswith(owner + "."):
+            continue
+        rest = key_mod[len(owner) + 1:].split(".")
+        if len(rest) != 2 or not rest[0].isdecimal():
+            continue
+        leaf, expert = rest[1], int(rest[0])
+        param = _EXPERT_LEAF_PARAM.get(leaf)
+        if param is None:
+            return None
+        stack = stacks.get(param)
+        if stack is None:
+            raise ValueError(f"{key_mod}: the adapter has no {param} stack at {owner}")
+        if expert >= stack.num_experts:
+            raise ValueError(f"{key_mod}: expert id {expert} >= num_experts {stack.num_experts} of the {owner} {param} stack")
+        return stack, leaf, expert
+    return None
+
+
+def merge_fused_expert_weight(w: torch.Tensor, stack: FusedExpertStack, leaf: str, expert: int) -> torch.Tensor:
+    """Apply one expert's fused LoRA delta, replicating peft's ParamWrapper.merge() op for op.
+
+    ParamWrapper computes delta = einsum("o r e, e r i -> e o i", B3, A3) in the adapter dtype
+    (no float32 upcast, unlike lora.Linear), scales it, and adds it in place. On CPU the
+    per-expert slice B_e @ A_e is bit-identical to the fused einsum's expert slice (verified
+    for the GLM-5.3-Flash factor shapes), so the delta can be computed one expert at a time
+    without holding the whole (num_experts, out, in) stack. For gate_up_proj the fused delta
+    is (2*moe_inter, hidden): rows [0, half) belong to gate_proj, rows [half, 2*half) to up_proj.
+    """
+    A3 = stack.A.reshape(stack.num_experts, stack.rank, stack.in_features)
+    A_e = A3[expert]
+    if stack.b_layout == "rank_major":
+        B3 = stack.B.reshape(stack.out_features, stack.rank, stack.num_experts)
+        B_e = B3[:, :, expert]
+    else:  # grouped_by_expert
+        B3 = stack.B.reshape(stack.out_features, stack.num_experts, stack.rank)
+        B_e = B3[:, expert, :]
+    delta = B_e @ A_e
+    delta = delta * stack.scaling
+    if stack.parameter == "gate_up_proj":
+        half = stack.out_features // 2
+        delta = delta[:half] if leaf == "gate_proj" else delta[half:]
     w += delta
     return w
 
@@ -649,7 +870,9 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("-t", "--type", dest="ftype", required=True,
                     help="quantization type (llama-quantize ftype names, e.g. Q4_K_M, IQ4_XS, Q8_0)")
     ap.add_argument("-l", "--lora-dir", type=Path, default=None,
-                    help="PEFT adapter directory (adapter_config.json + adapter_model.safetensors)")
+                    help="LoRA adapter directory: vanilla PEFT or unsloth format "
+                         "(adapter_config.json + adapter_model.safetensors; unsloth adapters with "
+                         "fused MoE expert LoRA are merged per expert on the fly)")
     ap.add_argument("--imatrix", type=Path, default=None, help="importance matrix file (gguf), as llama-quantize --imatrix")
     ap.add_argument("--tensor-type", action="append", default=[], metavar="NAME=TYPE",
                     help="quantize tensors matching NAME (regex) to TYPE; repeatable")
@@ -723,8 +946,16 @@ def main() -> int:
 
     # ---- LoRA ----
     lora_map: dict[str, LoraWeight] = {}
+    fused_map: dict[str, dict[str, FusedExpertStack]] = {}
     if args.lora_dir is not None:
-        lora_map = load_lora_adapter(args.lora_dir)
+        hp_dims = model.hparams
+        model_dims = {
+            "hidden": int(hp_dims.get("hidden_size") or 0),
+            "moe_intermediate": int(hp_dims.get("moe_intermediate_size") or 0),
+            "num_experts": int(hp_dims.get("n_routed_experts") or hp_dims.get("num_local_experts") or 0),
+        }
+        bundle = load_lora_adapter(args.lora_dir, model_dims=model_dims)
+        lora_map, fused_map = bundle.regular, bundle.fused
     else:
         logger.info("no --lora-dir given: converting the base model without merging")
 
@@ -960,6 +1191,10 @@ def main() -> int:
                     lw = lora_map.get(key_mod)
                     if lw is not None:
                         data = merge_lora_weight(data, lw)
+                    else:
+                        fe = match_fused_expert(fused_map, key_mod)
+                        if fe is not None:
+                            data = merge_fused_expert_weight(data, *fe)
                     # convert_hf_to_gguf: "convert any unsupported data types to float32"
                     if data.dtype not in (torch.float16, torch.float32):
                         data = data.to(torch.float32)

@@ -188,6 +188,21 @@ def size_label_for(entries: list["SourceEntry"], with_pruned: bool) -> str | Non
     return gguf.size_label(total_params, shared_params, expert_params, expert_count)
 
 
+def expert_count_from_entries(entries: list["SourceEntry"]) -> int:
+    """Routed-expert count implied by the stacked _exps tensors in the manifest.
+
+    Fallback for configs whose expert-count key is not in the driver's list (glm5-next
+    uses n_routed_experts); the converter stacks exactly this many experts per layer."""
+    expert_sum = 0
+    n_tensors = 0
+    for e in entries:
+        for o in e.outputs:
+            if "_exps." in o.name and len(o.shape) >= 3:
+                expert_sum += o.shape[-2 if ".bias" in o.name else -3]
+                n_tensors += 1
+    return (expert_sum // n_tensors) if n_tensors > 0 else 0
+
+
 # ---------------------------------------------------------------------------
 # LoRA adapter
 # ---------------------------------------------------------------------------
@@ -432,21 +447,16 @@ def load_lora_adapter(dir_lora: Path, model_dims: dict[str, int] | None = None) 
 
 
 def merge_lora_weight(w: torch.Tensor, lw: LoraWeight) -> torch.Tensor:
-    """Apply one LoRA delta, replicating peft's LoraLayer.merge() + get_delta_weight() op for op.
+    """Apply one LoRA delta, replicating peft's lora.Linear merge with loaded adapters.
 
-    peft on CPU with (b)float16 adapters: cast A and B to float32, delta = B @ A, scale it
-    in place, cast back to the adapter dtype, then base_weight.data += delta. The base weight
-    keeps its own dtype; the in-place add mirrors peft exactly (same torch op, same inputs,
-    same thread count -> same bits).
+    PeftModel.from_pretrained autocasts (b)float16 adapter factors to float32, so
+    get_delta_weight() computes delta = B @ A in float32 and scales it without casting
+    back, and merge() adds the float32 delta to the base weight in one step (a single
+    rounding). Replicate that exactly: same op, same inputs, same thread count -> same bits.
     """
-    if lw.dtype in (torch.float16, torch.bfloat16):
-        A, B = lw.A.float(), lw.B.float()
-    else:
-        A, B = lw.A, lw.B
-    delta = B @ A  # fan_in_fan_out adapters are rejected by the loader
+    A, B = lw.A.float(), lw.B.float()  # fan_in_fan_out adapters are rejected by the loader
+    delta = B @ A
     delta.mul_(lw.scaling)
-    if lw.dtype in (torch.float16, torch.bfloat16):
-        delta = delta.to(lw.dtype)
     w += delta
     return w
 
@@ -479,27 +489,29 @@ def match_fused_expert(fused_map: dict[str, dict[str, FusedExpertStack]], key_mo
 def merge_fused_expert_weight(w: torch.Tensor, stack: FusedExpertStack, leaf: str, expert: int) -> torch.Tensor:
     """Apply one expert's fused LoRA delta, replicating peft's ParamWrapper.merge() op for op.
 
-    ParamWrapper computes delta = einsum("o r e, e r i -> e o i", B3, A3) in the adapter dtype
-    (no float32 upcast, unlike lora.Linear), scales it, and adds it in place. On CPU the
-    per-expert slice B_e @ A_e is bit-identical to the fused einsum's expert slice (verified
-    for the GLM-5.3-Flash factor shapes), so the delta can be computed one expert at a time
-    without holding the whole (num_experts, out, in) stack. For gate_up_proj the fused delta
-    is (2*moe_inter, hidden): rows [0, half) belong to gate_proj, rows [half, 2*half) to up_proj.
+    PeftModel.from_pretrained autocasts (b)float16 factors to float32, so the delta is
+    einsum("o r e, e r i -> e o i") * scaling in float32; get_delta_weight() then casts it
+    to the base parameter dtype and merge() adds it in place. On CPU the per-expert slice
+    B_e @ A_e (upcast per slice) is bit-identical to the fused einsum's expert slice
+    (verified for the GLM-5.3-Flash factor shapes), so the delta can be computed one expert
+    at a time without holding the whole (num_experts, out, in) stack. For gate_up_proj the
+    fused delta is (2*moe_inter, hidden): rows [0, half) belong to gate_proj, rows
+    [half, 2*half) to up_proj.
     """
     A3 = stack.A.reshape(stack.num_experts, stack.rank, stack.in_features)
-    A_e = A3[expert]
+    A_e = A3[expert].float()
     if stack.b_layout == "rank_major":
         B3 = stack.B.reshape(stack.out_features, stack.rank, stack.num_experts)
-        B_e = B3[:, :, expert]
+        B_e = B3[:, :, expert].float()
     else:  # grouped_by_expert
         B3 = stack.B.reshape(stack.out_features, stack.num_experts, stack.rank)
-        B_e = B3[:, expert, :]
+        B_e = B3[:, expert, :].float()
     delta = B_e @ A_e
-    delta = delta * stack.scaling
+    delta.mul_(stack.scaling)
     if stack.parameter == "gate_up_proj":
         half = stack.out_features // 2
         delta = delta[:half] if leaf == "gate_proj" else delta[half:]
-    w += delta
+    w += delta.to(w.dtype)  # ParamWrapper casts the delta to the base parameter dtype
     return w
 
 
@@ -1016,7 +1028,12 @@ def main() -> int:
     hp = model.hparams
     n_head = int(hp.get("num_attention_heads") or hp.get("num_heads") or 1)
     n_head_kv = int(hp.get("num_key_value_heads") or n_head)
-    n_expert = int(hp.get("num_experts") or hp.get("num_local_experts") or 0)
+    # the resolver's expert-count rules must see what the converter writes to the GGUF
+    # metadata (e.g. glm5-next: add_expert_count(n_routed_experts)); fall back to the
+    # stacked expert tensors when the config key is not in this list
+    n_expert = int(hp.get("num_experts") or hp.get("num_local_experts") or hp.get("n_routed_experts") or 0)
+    if n_expert == 0:
+        n_expert = expert_count_from_entries(entries)
     hidden = int(hp.get("hidden_size") or 0)
     head_dim = int(hp.get("head_dim") or (hidden // n_head if n_head else 0))
     arch_name = gguf.MODEL_ARCH_NAMES[model.model_arch]

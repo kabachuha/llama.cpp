@@ -243,6 +243,14 @@ def main() -> int:
     args = parse_args()
     t_start = time.time()
 
+    # the convert/quantize steps run subprocesses with a fixed cwd; all paths must be absolute
+    args.model = args.model.resolve()
+    args.lora_dir = args.lora_dir.resolve()
+    args.output = args.output.resolve()
+    args.workdir = args.workdir.resolve()
+    if args.merged_dir is not None:
+        args.merged_dir = args.merged_dir.resolve()
+
     model_dir: Path = args.model
     if not model_dir.is_dir():
         log.error("model directory not found: %s", model_dir)
@@ -259,6 +267,9 @@ def main() -> int:
     # (basename/finetune/size_label), so the parity run must show convert the same name
     # the hybrid run sees.
     merged_dir = args.merged_dir if args.merged_dir is not None else args.output.parent / model_dir.name
+    if merged_dir.resolve() == model_dir.resolve():
+        log.error("merged dir %s is the source model dir; pass --merged-dir somewhere else", merged_dir)
+        return 1
     args.output.parent.mkdir(parents=True, exist_ok=True)
 
     def cleanup(p: Path) -> None:
